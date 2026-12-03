@@ -96,7 +96,16 @@ def main() -> None:
     if chartreuse.is_migration_needed:
         stopped: list[str] = []
         if ENABLE_STOP_PODS:
-            stopped = deployment_manager.stop_pods()
+            try:
+                stopped = deployment_manager.stop_pods()
+            except Exception:
+                # No migration ran. Restore only scales the annotated Deployments still at 0 replicas.
+                logger.error("Stopping the Deployments failed. No migration ran: restoring them.")
+                try:
+                    deployment_manager.restore_stopped_pods()
+                except Exception:
+                    logger.exception("Couldn't restore the Deployments, run 'chartreuse-restore' MANUALLY!")
+                raise
 
         try:
             chartreuse.upgrade()

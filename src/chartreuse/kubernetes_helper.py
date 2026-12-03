@@ -18,6 +18,9 @@ from collections.abc import Callable, Generator
 from typing import Any
 
 import kubernetes
+import urllib3
+
+from .utils.retry import retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,10 @@ STOPPED_ANNOTATION = "wiremind.io/stopped-by"
 # Set by pause_hpa() on the HPA itself; stores the pre-pause spec.behavior as JSON ("" when
 # absent) so resume_hpa() can restore it exactly. Presence of the annotation == "paused by us".
 PAUSED_ANNOTATION = "wiremind.io/pre-pause-scale-behavior"
+# An error of the API server (ApiException), or no answer at all (urllib3, for example during a restart).
+KUBERNETES_ERRORS = (kubernetes.client.rest.ApiException, urllib3.exceptions.HTTPError)
+# A retry starts at most 120 seconds after the first attempt.
+KUBERNETES_MAX_WAIT = 120.0
 
 
 def load_kubernetes_config(use_kubeconfig: bool | None = None) -> None:
@@ -102,6 +109,36 @@ def retry_kubernetes_request_no_ignore(function: Callable) -> Callable:
     return wrapper
 
 
+def _is_final_kubernetes_error(e: BaseException) -> bool:
+    # A 429 or a 5xx can pass. Any other answer of the API server will not change.
+    if not isinstance(e, kubernetes.client.rest.ApiException) or e.status is None:
+        return False
+    return e.status != 429 and e.status < 500
+
+
+def retry_kubernetes_with_backoff[**P, R](function: Callable[P, R]) -> Callable[P, R | None]:
+    """
+    Retry a Kubernetes API request with a backoff, and ignore a 404.
+
+    Use it only on requests that set an absolute state, such as the ones that start the pods again.
+    """
+    retried = retry_with_backoff(KUBERNETES_ERRORS, is_final=_is_final_kubernetes_error, max_wait=KUBERNETES_MAX_WAIT)(
+        function
+    )
+
+    @functools.wraps(function)
+    def wrapper(*args: P.args, **kwargs: P.kwargs) -> R | None:
+        try:
+            return retried(*args, **kwargs)
+        except kubernetes.client.rest.ApiException as e:
+            if e.status == 404:
+                logger.warning("Not found, ignoring.")
+                return None
+            raise
+
+    return wrapper
+
+
 def _get_namespace_from_kube() -> str:
     return open("/var/run/secrets/kubernetes.io/serviceaccount/namespace").read()
 
@@ -149,7 +186,7 @@ class KubernetesDeploymentManager:
         self.client_appsv1_api.patch_namespaced_deployment_scale(deployment_name, self.namespace, body)
         logger.debug("Done deleting.")
 
-    @retry_kubernetes_request
+    @retry_kubernetes_with_backoff
     def scale_up_deployment(self, deployment_name: str, pod_amount: int) -> None:
         body = self.get_deployment_scale(deployment_name)
         logger.debug("Recreating backend Pods for %s", deployment_name)
@@ -194,6 +231,10 @@ class KubernetesDeploymentManager:
             return False
         return True
 
+    @retry_kubernetes_with_backoff
+    def _read_deployment(self, deployment_name: str) -> kubernetes.client.V1Deployment:
+        return self.client_appsv1_api.read_namespaced_deployment(deployment_name, self.namespace)
+
     def get_deployment_hpa(self, *, deployment_name: str) -> Generator:
         for hpa in self.client_autoscalingv2_api.list_namespaced_horizontal_pod_autoscaler(self.namespace).items:
             if hpa.spec.scale_target_ref.kind == "Deployment" and hpa.spec.scale_target_ref.name == deployment_name:
@@ -204,7 +245,7 @@ class KubernetesDeploymentManager:
             name=hpa_name, namespace=self.namespace, body=body
         )
 
-    @retry_kubernetes_request
+    @retry_kubernetes_with_backoff
     def annotate_deployment(self, deployment_name: str, annotations: dict[str, str | None]) -> None:
         """
         Add or update annotations on a Deployment. A None value removes the annotation.
@@ -212,7 +253,7 @@ class KubernetesDeploymentManager:
         body = {"metadata": {"annotations": annotations}}
         self.client_appsv1_api.patch_namespaced_deployment(deployment_name, self.namespace, body)
 
-    @retry_kubernetes_request_no_ignore
+    @retry_with_backoff(KUBERNETES_ERRORS, is_final=_is_final_kubernetes_error, max_wait=KUBERNETES_MAX_WAIT)
     def _get_expected_deployment_scale_dict(self) -> dict[int, dict[str, int]]:
         """
         Return a dict of expected deployment scale:
@@ -284,7 +325,7 @@ class KubernetesDeploymentManager:
             }
             self.patch_deployment_hpa(hpa_name=hpa.metadata.name, body=body)
 
-    @retry_kubernetes_request
+    @retry_kubernetes_with_backoff
     def resume_hpa(self, *, deployment_name: str) -> None:
         """
         Undo pause_hpa(): restore the exact pre-pause spec.behavior (or clear it when there
@@ -301,7 +342,7 @@ class KubernetesDeploymentManager:
             }
             self.patch_deployment_hpa(hpa_name=hpa.metadata.name, body=body)
 
-    @retry_kubernetes_request
+    @retry_kubernetes_with_backoff
     def re_enable_hpa(self, *, deployment_name: str) -> None:
         """
         Repair an HPA left pointing at a wm--disabled--kube- target by a pre-7.0.1 chartreuse
@@ -406,12 +447,9 @@ class KubernetesDeploymentManager:
             for name, expected_scale in expected_deployment_scale_dict[priority].items():
                 self.resume_hpa(deployment_name=name)
                 self.re_enable_hpa(deployment_name=name)
-                try:
-                    deployment = self.client_appsv1_api.read_namespaced_deployment(name, self.namespace)
-                except kubernetes.client.rest.ApiException as e:
-                    if e.status == 404:
-                        continue
-                    raise
+                deployment = self._read_deployment(name)
+                if deployment is None:
+                    continue
                 if STOPPED_ANNOTATION not in (deployment.metadata.annotations or {}):
                     continue
                 if not deployment.spec.replicas:

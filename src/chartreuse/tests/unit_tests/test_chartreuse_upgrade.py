@@ -120,3 +120,45 @@ def test_chartreuse_upgrade_failed_migration_keeps_pods_stopped(
         chartreuse.chartreuse_upgrade.main()
     mocked_start_pods.assert_not_called()
     assert "These Deployments stay stopped: api, worker." in caplog.text
+
+
+def test_chartreuse_upgrade_failed_stop_restores_pods(mocker: MockerFixture) -> None:
+    """
+    Test that a failed stop restores the pods, skips the migration and raises the stop error.
+    """
+    configure_chartreuse_mock(mocker=mocker, is_migration_needed=True)
+    mocked_upgrade = mocker.patch("chartreuse.chartreuse.Chartreuse.upgrade")
+    mocker.patch(
+        "chartreuse.kubernetes_helper.KubernetesDeploymentManager.stop_pods", side_effect=RuntimeError("stop failed")
+    )
+    mocked_restore = mocker.patch("chartreuse.kubernetes_helper.KubernetesDeploymentManager.restore_stopped_pods")
+    mocker.patch("chartreuse.chartreuse_upgrade.get_version", return_value="5.0.0")
+    configure_os_environ_mock(mocker=mocker, additional_environment={"HELM_CHART_APP_VERSION": "5.0.0"})
+
+    with pytest.raises(RuntimeError, match="stop failed"):
+        chartreuse.chartreuse_upgrade.main()
+    mocked_restore.assert_called_once_with()
+    mocked_upgrade.assert_not_called()
+
+
+def test_chartreuse_upgrade_failed_stop_and_restore_raises_the_stop_error(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    Test that, when the restore fails too, chartreuse logs it and raises the stop error.
+    """
+    configure_chartreuse_mock(mocker=mocker, is_migration_needed=True)
+    mocker.patch(
+        "chartreuse.kubernetes_helper.KubernetesDeploymentManager.stop_pods", side_effect=RuntimeError("stop failed")
+    )
+    mocker.patch(
+        "chartreuse.kubernetes_helper.KubernetesDeploymentManager.restore_stopped_pods",
+        side_effect=RuntimeError("restore failed"),
+    )
+    mocker.patch("chartreuse.chartreuse_upgrade.get_version", return_value="5.0.0")
+    configure_os_environ_mock(mocker=mocker, additional_environment={"HELM_CHART_APP_VERSION": "5.0.0"})
+
+    with pytest.raises(RuntimeError, match="stop failed"):
+        chartreuse.chartreuse_upgrade.main()
+    assert "run 'chartreuse-restore' MANUALLY" in caplog.text
+    assert "restore failed" in caplog.text

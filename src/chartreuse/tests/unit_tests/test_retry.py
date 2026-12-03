@@ -4,15 +4,6 @@ from pytest_mock import MockerFixture
 from chartreuse.utils.retry import retry_with_backoff
 
 
-@pytest.fixture
-def sleeps(mocker: MockerFixture) -> list[float]:
-    """A clock that only advances when the code sleeps. Returns the list of sleeps."""
-    slept: list[float] = []
-    mocker.patch("chartreuse.utils.retry.time.monotonic", side_effect=lambda: sum(slept))
-    mocker.patch("chartreuse.utils.retry.time.sleep", side_effect=slept.append)
-    return slept
-
-
 def test_retry_succeeds_after_failures(mocker: MockerFixture, sleeps: list[float]) -> None:
     function = mocker.Mock(side_effect=[ConnectionError(), ConnectionError(), "ok"], __name__="function")
 

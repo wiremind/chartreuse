@@ -13,6 +13,12 @@
 - `alembic upgrade head` never retries: a DDL that is not transactional (ClickHouse) can stay half
   applied after a failure.
 - When the migration fails, chartreuse logs the Deployments that stay stopped.
+- When stopping the Deployments fails, chartreuse does not migrate and restores them like
+  `chartreuse-restore`: it resumes the HPAs and scales the stopped Deployments still at 0 replicas.
+- The Kubernetes requests that start the pods again retry with the same backoff, for 2 minutes at
+  most: the Expected Deployment Scale list, the HPA resume, the Deployment read, the scale up and the
+  annotation. They retry a 429, a 5xx or no answer from the API server. Any other answer fails at once.
+  The requests that stop the pods keep one retry after 5 seconds.
 
 ## v7.2.0 (2026-11-04)
 
