@@ -334,7 +334,7 @@ class KubernetesDeploymentManager:
         else:
             raise Exception("Timed out waiting for pods to be deleted: aborting.")
 
-    def stop_pods(self) -> None:
+    def stop_pods(self) -> list[str]:
         """
         Scale to 0 all deployments for which an ExpectedDeploymentScale links to.
         stop all deployments, then wait for actual stop, by priority (descending order):
@@ -345,14 +345,17 @@ class KubernetesDeploymentManager:
         logger.info("Scaling down application Deployments...")
         if not expected_deployment_scale_dict:
             logger.info("No Deployments to scale down")
-            return
+            return []
 
+        stopped: list[str] = []
         priorities: list[int] = sorted(expected_deployment_scale_dict, reverse=True)
         for priority in priorities:
             priority_dict: dict[str, int] = expected_deployment_scale_dict[priority]
             if len(priority_dict):
                 self._stop_deployments(priority_dict)
+                stopped.extend(priority_dict)
         logger.info("Done scaling down application Deployments.")
+        return stopped
 
     def start_pods(self) -> None:
         """

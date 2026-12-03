@@ -46,7 +46,7 @@ def test_stop_pods_priority(mocker: MockerFixture) -> None:
     )
     mocked_stop_deployments = mocker.patch.object(kdm, "_stop_deployments")
 
-    kdm.stop_pods()
+    assert kdm.stop_pods() == ["first", "second", "last"]
 
     assert mocked_stop_deployments.mock_calls == [
         unittest.mock.call({"first": 17}),

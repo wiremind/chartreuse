@@ -94,10 +94,21 @@ def main() -> None:
     )
 
     if chartreuse.is_migration_needed:
+        stopped: list[str] = []
         if ENABLE_STOP_PODS:
-            deployment_manager.stop_pods()
+            stopped = deployment_manager.stop_pods()
 
-        chartreuse.upgrade()
+        try:
+            chartreuse.upgrade()
+        except Exception:
+            # The schema can be partially migrated: starting the pods is a human decision.
+            if stopped:
+                logger.error(
+                    "Migration failed. These Deployments stay stopped: %s. "
+                    "Fix the cause, then deploy again or run 'chartreuse-restore'.",
+                    ", ".join(stopped),
+                )
+            raise
 
         if not ENABLE_STOP_PODS:
             return

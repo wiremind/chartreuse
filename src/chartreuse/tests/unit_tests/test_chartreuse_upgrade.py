@@ -101,3 +101,22 @@ def test_chartreuse_upgrade_compatibility_check(
             assert "ABORTING!" in str(excinfo.value)
     else:
         chartreuse.chartreuse_upgrade.main()
+
+
+def test_chartreuse_upgrade_failed_migration_keeps_pods_stopped(
+    mocker: MockerFixture, caplog: pytest.LogCaptureFixture
+) -> None:
+    """
+    Test that a failed migration does not start the stopped pods, logs them and raises.
+    """
+    configure_chartreuse_mock(mocker=mocker, is_migration_needed=True)
+    mocker.patch("chartreuse.chartreuse.Chartreuse.upgrade", side_effect=RuntimeError("migration failed"))
+    mocker.patch("chartreuse.kubernetes_helper.KubernetesDeploymentManager.stop_pods", return_value=["api", "worker"])
+    mocked_start_pods = mocker.patch("chartreuse.kubernetes_helper.KubernetesDeploymentManager.start_pods")
+    mocker.patch("chartreuse.chartreuse_upgrade.get_version", return_value="5.0.0")
+    configure_os_environ_mock(mocker=mocker, additional_environment={"HELM_CHART_APP_VERSION": "5.0.0"})
+
+    with pytest.raises(RuntimeError, match="migration failed"):
+        chartreuse.chartreuse_upgrade.main()
+    mocked_start_pods.assert_not_called()
+    assert "These Deployments stay stopped: api, worker." in caplog.text

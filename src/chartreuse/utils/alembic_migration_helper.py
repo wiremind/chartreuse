@@ -5,10 +5,17 @@ from subprocess import SubprocessError
 
 import sqlalchemy
 from sqlalchemy import inspect
+from sqlalchemy.engine import make_url
 
 from .command import run_command
+from .retry import retry_with_backoff
 
 logger = logging.getLogger(__name__)
+
+
+def _is_final_database_error(e: BaseException) -> bool:
+    # NoSuchModuleError (unknown dialect) is an ArgumentError.
+    return isinstance(e, ImportError | sqlalchemy.exc.ArgumentError)
 
 
 class AlembicMigrationHelper:
@@ -65,8 +72,21 @@ class AlembicMigrationHelper:
 
         logger.info("alembic.ini was configured for section %s.", self.alembic_section_name)
 
+    # Any exception: the drivers raise unrelated types for an unreachable database.
+    # A missing driver or a malformed URL is final.
+    @retry_with_backoff((Exception,), is_final=_is_final_database_error)
     def _get_table_list(self) -> list[str]:
-        return inspect(sqlalchemy.create_engine(self.database_url)).get_table_names()
+        connect_args = {}
+        url = make_url(self.database_url)
+        # libpq option, accepted by psycopg2 and psycopg only. A value in the URL wins.
+        if url.drivername in ("postgresql", "postgresql+psycopg2", "postgresql+psycopg"):
+            if "connect_timeout" not in url.query:
+                connect_args = {"connect_timeout": 10}
+        engine = sqlalchemy.create_engine(self.database_url, connect_args=connect_args)
+        try:
+            return inspect(engine).get_table_names()
+        finally:
+            engine.dispose()
 
     def is_postgres_empty(self) -> bool:
         table_list = self._get_table_list()
@@ -79,9 +99,13 @@ class AlembicMigrationHelper:
             return False
         return True
 
+    # TimeoutExpired is a SubprocessError: a command that hangs is retried too.
+    @retry_with_backoff((SubprocessError,))
     def _get_alembic_current(self) -> str:
         command: str = f"alembic -c {self.alembic_config_file_path} {self.additional_parameters} current"
-        alembic_current, stderr, returncode = run_command(command, return_result=True, cwd=self.alembic_directory_path)
+        alembic_current, stderr, returncode = run_command(
+            command, return_result=True, timeout=60, cwd=self.alembic_directory_path
+        )
         if returncode != 0:
             raise SubprocessError(f"{command} has failed: {alembic_current}, {stderr}")
         return alembic_current
