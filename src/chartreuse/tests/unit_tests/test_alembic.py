@@ -1,6 +1,8 @@
 import os
 import tempfile
 
+import pytest
+import sqlalchemy
 from alembic.config import Config
 from pytest_mock.plugin import MockerFixture
 
@@ -195,7 +197,7 @@ def test_additional_parameters_current(mocker: MockerFixture) -> None:
     )
     alembic_migration_helper._get_alembic_current()
     mocked_run_command.assert_called_with(
-        "alembic -c alembic.ini foo bar current", cwd="/app/alembic", return_result=True
+        "alembic -c alembic.ini foo bar current", return_result=True, timeout=60, cwd="/app/alembic"
     )
 
 
@@ -430,3 +432,88 @@ sqlalchemy.url = postgresql://wiremind_owner@localhost:5432/wiremind
 
         alembic_config = Config(alembic_ini_path, ini_section="postgresql")
         assert alembic_config.get_main_option("sqlalchemy.url") == database_url
+
+
+def _helper(database_url: str = "foo") -> chartreuse.utils.AlembicMigrationHelper:
+    return chartreuse.utils.AlembicMigrationHelper(
+        database_url=database_url, alembic_section_name="test", configure=False, skip_db_checks=True
+    )
+
+
+def test_get_table_list_retries_when_database_is_unreachable(mocker: MockerFixture) -> None:
+    mocker.patch("chartreuse.utils.retry.time.sleep")
+    mocker.patch("chartreuse.utils.alembic_migration_helper.sqlalchemy.create_engine")
+    mocked_inspect = mocker.patch("chartreuse.utils.alembic_migration_helper.inspect")
+    mocked_inspect.return_value.get_table_names.side_effect = [ConnectionError("refused"), ["foobar"]]
+
+    assert _helper("postgresql://user@localhost/db")._get_table_list() == ["foobar"]
+
+
+@pytest.mark.parametrize("database_url", ["not a url", "postgresql+nosuchdriver://user@localhost/db"])
+def test_get_table_list_does_not_retry_a_malformed_url(mocker: MockerFixture, database_url: str) -> None:
+    mocked_sleep = mocker.patch("chartreuse.utils.retry.time.sleep")
+
+    with pytest.raises(sqlalchemy.exc.ArgumentError):
+        _helper(database_url)._get_table_list()
+    mocked_sleep.assert_not_called()
+
+
+def test_get_table_list_does_not_retry_a_missing_driver(mocker: MockerFixture) -> None:
+    mocked_sleep = mocker.patch("chartreuse.utils.retry.time.sleep")
+    mocker.patch(
+        "chartreuse.utils.alembic_migration_helper.sqlalchemy.create_engine",
+        side_effect=ModuleNotFoundError("No module named 'psycopg2'"),
+    )
+
+    with pytest.raises(ModuleNotFoundError):
+        _helper("postgresql://user@localhost/db")._get_table_list()
+    mocked_sleep.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "database_url, expected_connect_args",
+    [
+        ("postgresql://user@localhost/db", {"connect_timeout": 10}),
+        ("postgresql+psycopg://user@localhost/db", {"connect_timeout": 10}),
+        ("postgresql+pg8000://user@localhost/db", {}),
+        ("postgresql://user@localhost/db?connect_timeout=3", {}),
+        ("clickhouse://user@localhost:8123/db", {}),
+    ],
+)
+def test_get_table_list_sets_connect_timeout_for_libpq_drivers(
+    mocker: MockerFixture, database_url: str, expected_connect_args: dict[str, int]
+) -> None:
+    mocked_create_engine = mocker.patch("chartreuse.utils.alembic_migration_helper.sqlalchemy.create_engine")
+    mocker.patch("chartreuse.utils.alembic_migration_helper.inspect")
+
+    _helper(database_url)._get_table_list()
+    mocked_create_engine.assert_called_once_with(database_url, connect_args=expected_connect_args)
+
+
+def test_get_alembic_current_retries_when_command_fails_or_hangs(mocker: MockerFixture) -> None:
+    import subprocess
+
+    mocker.patch("chartreuse.utils.retry.time.sleep")
+    mocked_run_command = mocker.patch(
+        "chartreuse.utils.alembic_migration_helper.run_command",
+        side_effect=[("", "refused", 1), subprocess.TimeoutExpired("alembic", 60), ("e1f79bafdfa2 (head)", "", 0)],
+    )
+
+    assert _helper()._get_alembic_current() == "e1f79bafdfa2 (head)"
+    assert mocked_run_command.call_count == 3
+    assert mocked_run_command.call_args.kwargs["timeout"] == 60
+
+
+def test_upgrade_db_is_not_retried(mocker: MockerFixture) -> None:
+    import subprocess
+
+    mocked_sleep = mocker.patch("chartreuse.utils.retry.time.sleep")
+    mocked_run_command = mocker.patch(
+        "chartreuse.utils.alembic_migration_helper.run_command",
+        side_effect=subprocess.CalledProcessError(1, "alembic upgrade head"),
+    )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        _helper().upgrade_db()
+    assert mocked_run_command.call_count == 1
+    mocked_sleep.assert_not_called()

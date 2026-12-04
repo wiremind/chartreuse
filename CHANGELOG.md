@@ -1,5 +1,25 @@
 # Changelog
 
+## v7.2.1 (2026-12-04)
+
+### Fix
+- The database checks before a migration (the table list and `alembic current`) retry with an
+  exponential backoff: 2 seconds, doubled up to 30 seconds. No retry starts later than 6 minutes after
+  the first attempt, so the checks survive a database outage of 5 minutes. These checks only read.
+  A missing driver or a malformed URL fails at once. Other permanent errors, such as bad credentials,
+  fail after about 6 minutes.
+- Each attempt has a timeout: 10 seconds to connect to PostgreSQL (psycopg2 and psycopg), 60 seconds
+  for `alembic current`.
+- `alembic upgrade head` never retries: a DDL that is not transactional (ClickHouse) can stay half
+  applied after a failure.
+- When the migration fails, chartreuse logs the Deployments that stay stopped.
+- When stopping the Deployments fails, chartreuse does not migrate and restores them like
+  `chartreuse-restore`: it resumes the HPAs and scales the stopped Deployments still at 0 replicas.
+- The Kubernetes requests that start the pods again retry with the same backoff, for 2 minutes at
+  most: the Expected Deployment Scale list, the HPA resume, the Deployment read, the scale up and the
+  annotation. They retry a 429, a 5xx or no answer from the API server. Any other answer fails at once.
+  The requests that stop the pods keep one retry after 5 seconds.
+
 ## v7.2.0 (2026-11-04)
 
 ### Python

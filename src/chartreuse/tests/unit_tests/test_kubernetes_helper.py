@@ -3,6 +3,7 @@ import unittest
 
 import kubernetes
 import pytest
+import urllib3
 from pytest_mock import MockerFixture
 
 from chartreuse.kubernetes_helper import PAUSED_ANNOTATION, STOPPED_ANNOTATION, KubernetesDeploymentManager
@@ -46,7 +47,7 @@ def test_stop_pods_priority(mocker: MockerFixture) -> None:
     )
     mocked_stop_deployments = mocker.patch.object(kdm, "_stop_deployments")
 
-    kdm.stop_pods()
+    assert kdm.stop_pods() == ["first", "second", "last"]
 
     assert mocked_stop_deployments.mock_calls == [
         unittest.mock.call({"first": 17}),
@@ -299,3 +300,63 @@ def test_is_deployment_stopped(mocker: MockerFixture, phase: str, expected_stopp
     mocker.patch.object(kdm, "_get_pods_from_deployment", return_value=[pod])
 
     assert kdm.is_deployment_stopped("worker") is expected_stopped
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        kubernetes.client.rest.ApiException(status=504),
+        kubernetes.client.rest.ApiException(status=429),
+        urllib3.exceptions.MaxRetryError(None, "/apis", "connection refused"),
+    ],
+)
+def test_scale_up_deployment_retries_transient_errors(
+    mocker: MockerFixture, sleeps: list[float], error: Exception
+) -> None:
+    kdm = _make_kdm(mocker)
+    kdm.client_appsv1_api.patch_namespaced_deployment_scale.side_effect = [error, None]
+
+    kdm.scale_up_deployment("worker", 2)
+    assert kdm.client_appsv1_api.patch_namespaced_deployment_scale.call_count == 2
+    assert sleeps == [2.0]
+
+
+def test_scale_up_deployment_raises_final_errors_at_once(mocker: MockerFixture, sleeps: list[float]) -> None:
+    kdm = _make_kdm(mocker)
+    kdm.client_appsv1_api.patch_namespaced_deployment_scale.side_effect = kubernetes.client.rest.ApiException(
+        status=403
+    )
+
+    with pytest.raises(kubernetes.client.rest.ApiException):
+        kdm.scale_up_deployment("worker", 2)
+    assert sleeps == []
+
+
+def test_scale_up_deployment_raises_when_budget_is_spent(mocker: MockerFixture, sleeps: list[float]) -> None:
+    kdm = _make_kdm(mocker)
+    kdm.client_appsv1_api.patch_namespaced_deployment_scale.side_effect = kubernetes.client.rest.ApiException(
+        status=503
+    )
+
+    with pytest.raises(kubernetes.client.rest.ApiException):
+        kdm.scale_up_deployment("worker", 2)
+    # 2 + 4 + 8 + 16 + 3 * 30 = 120 seconds: the next retry would start after the budget.
+    assert sleeps == [2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
+
+
+def test_restore_stopped_pods_retries_reading_the_deployment(mocker: MockerFixture, sleeps: list[float]) -> None:
+    kdm = _make_kdm(mocker)
+    mocker.patch.object(kdm, "_get_expected_deployment_scale_dict", return_value={0: {"worker": 2}})
+    kdm.client_appsv1_api.read_namespaced_deployment.side_effect = [
+        kubernetes.client.rest.ApiException(status=504),
+        _make_deployment(mocker, {STOPPED_ANNOTATION: "concerned"}, 0),
+    ]
+    mocker.patch.object(kdm, "resume_hpa")
+    mocker.patch.object(kdm, "re_enable_hpa")
+    mocked_scale_up = mocker.patch.object(kdm, "scale_up_deployment")
+    mocker.patch.object(kdm, "annotate_deployment")
+
+    kdm.restore_stopped_pods()
+
+    assert mocked_scale_up.mock_calls == [unittest.mock.call("worker", 2)]
+    assert sleeps == [2.0]
