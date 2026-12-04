@@ -1,6 +1,6 @@
 # Changelog
 
-## v7.2.1 (unreleased)
+## v7.2.1 (2026-12-04)
 
 ### Fix
 - The database checks before a migration (the table list and `alembic current`) retry with an
