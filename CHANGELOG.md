@@ -1,5 +1,15 @@
 # Changelog
 
+## v7.2.2 (unreleased)
+
+### Fix
+- Resuming a paused HPA puts back only its `spec.behavior.scaleUp.selectPolicy`, the field that the
+  pause changed, instead of the whole `spec.behavior` saved before the pause. With
+  `CHARTREUSE_UPGRADE_BEFORE_DEPLOYMENT`, the deployment runs between the pause and the resume: when it
+  changes the HPA's `behavior` (a stabilization window, a scaling policy), the resume no longer undoes
+  that change. The annotation format does not change, so an HPA paused by an older version resumes
+  correctly.
+
 ## v7.2.1 (2026-12-04)
 
 ### Fix

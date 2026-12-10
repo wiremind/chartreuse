@@ -34,7 +34,7 @@ TERMINAL_POD_PHASES = ("Failed", "Succeeded")
 # restore_stopped_pods(). Allows telling "stopped by us" apart from "deliberately scaled to 0".
 STOPPED_ANNOTATION = "wiremind.io/stopped-by"
 # Set by pause_hpa() on the HPA itself; stores the pre-pause spec.behavior as JSON ("" when
-# absent) so resume_hpa() can restore it exactly. Presence of the annotation == "paused by us".
+# absent) so resume_hpa() can put back its scaleUp.selectPolicy. Presence of the annotation == "paused by us".
 PAUSED_ANNOTATION = "wiremind.io/pre-pause-scale-behavior"
 # An error of the API server (ApiException), or no answer at all (urllib3, for example during a restart).
 KUBERNETES_ERRORS = (kubernetes.client.rest.ApiException, urllib3.exceptions.HTTPError)
@@ -310,9 +310,9 @@ class KubernetesDeploymentManager:
         Disabled) so they can't start pods mid-migration. Unlike breaking the scaleTargetRef,
         the HPA stays Healthy: no FailedGetScale events, no Degraded ArgoCD application.
 
-        The pre-pause spec.behavior is saved in PAUSED_ANNOTATION so resume_hpa() can restore
-        it exactly. Idempotent: an already-paused HPA is left alone (never overwrite the
-        saved original with a paused state).
+        The pre-pause spec.behavior is saved in PAUSED_ANNOTATION so resume_hpa() can put back
+        its scaleUp.selectPolicy. Idempotent: an already-paused HPA is left alone (never overwrite
+        the saved original with a paused state).
         """
         for hpa in self.get_deployment_hpa(deployment_name=deployment_name):
             if PAUSED_ANNOTATION in (hpa.metadata.annotations or {}):
@@ -328,17 +328,23 @@ class KubernetesDeploymentManager:
     @retry_kubernetes_with_backoff
     def resume_hpa(self, *, deployment_name: str) -> None:
         """
-        Undo pause_hpa(): restore the exact pre-pause spec.behavior (or clear it when there
-        was none) and drop PAUSED_ANNOTATION. No-op on HPAs that don't carry the annotation,
-        so it is always safe to call.
+        Undo pause_hpa(): put back the pre-pause scaleUp.selectPolicy (or remove it when there
+        was none, so Kubernetes defaults it to Max) and drop PAUSED_ANNOTATION. No-op on HPAs
+        that don't carry the annotation, so it is always safe to call.
+
+        Only the field that the pause changed is restored. The rest of spec.behavior may have
+        been changed since the pause, by the deployment that runs between stop_pods() and
+        restore_stopped_pods() (CHARTREUSE_UPGRADE_BEFORE_DEPLOYMENT): restoring the whole
+        saved behavior would undo that change.
         """
         for hpa in self.get_deployment_hpa(deployment_name=deployment_name):
             saved = (hpa.metadata.annotations or {}).get(PAUSED_ANNOTATION)
             if saved is None:
                 continue
+            saved_scale_up = (json.loads(saved) if saved else {}).get("scaleUp") or {}
             body = {
                 "metadata": {"annotations": {PAUSED_ANNOTATION: None}},
-                "spec": {"behavior": json.loads(saved) if saved else None},
+                "spec": {"behavior": {"scaleUp": {"selectPolicy": saved_scale_up.get("selectPolicy")}}},
             }
             self.patch_deployment_hpa(hpa_name=hpa.metadata.name, body=body)
 
@@ -430,7 +436,7 @@ class KubernetesDeploymentManager:
         Only the replica restore is gated on STOPPED_ANNOTATION, so a Deployment deliberately
         scaled to zero outside of stop_pods() is left alone. HPA resume/repair on the other
         hand runs for EVERY tracked Deployment: a pause left behind by a crashed run is not
-        self-healing (ArgoCD ignores the live-only spec.behavior field), and resuming an
+        self-healing (no chart renders scaleUp.selectPolicy, so ArgoCD never resets it), and resuming an
         unpaused HPA is a no-op.
 
         Meant to run after the deployment that follows a stop_pods() without start_pods()

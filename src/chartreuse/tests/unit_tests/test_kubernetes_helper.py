@@ -248,18 +248,37 @@ def test_pause_hpa_is_idempotent(mocker: MockerFixture) -> None:
     assert mocked_patch.mock_calls == []
 
 
-def test_resume_hpa_restores_original_behavior(mocker: MockerFixture) -> None:
+def test_resume_hpa_restores_only_the_select_policy(mocker: MockerFixture) -> None:
     """
-    Test that resume_hpa restores the exact pre-pause behavior (or clears the field when
-    there was none) and drops PAUSED_ANNOTATION; unannotated HPAs are untouched.
+    Test that resume_hpa puts back only the pre-pause scaleUp.selectPolicy (removes it when
+    there was none) and drops PAUSED_ANNOTATION, leaving the rest of the live behavior as the
+    deployment that ran during the pause set it; unannotated HPAs are untouched.
     """
     kdm = _make_kdm(mocker)
-    behavior = {"scaleDown": {"stabilizationWindowSeconds": 300}}
+    saved_behavior = {
+        "scaleUp": {"selectPolicy": "Max", "stabilizationWindowSeconds": 0},
+        "scaleDown": {"stabilizationWindowSeconds": 300},
+    }
+    # The deployment that ran during the pause raised the scale-down window to 1800.
+    live_behavior = {
+        "scaleUp": {"selectPolicy": "Disabled", "stabilizationWindowSeconds": 0},
+        "scaleDown": {"stabilizationWindowSeconds": 1800},
+    }
     hpas = [
-        _make_hpa(
-            mocker, "had-behavior", {PAUSED_ANNOTATION: json.dumps(behavior)}, {"scaleUp": {"selectPolicy": "Disabled"}}
-        ),
+        _make_hpa(mocker, "had-behavior", {PAUSED_ANNOTATION: json.dumps(saved_behavior)}, live_behavior),
         _make_hpa(mocker, "had-none", {PAUSED_ANNOTATION: ""}, {"scaleUp": {"selectPolicy": "Disabled"}}),
+        _make_hpa(
+            mocker,
+            "was-disabled",
+            {PAUSED_ANNOTATION: json.dumps({"scaleUp": {"selectPolicy": "Disabled"}})},
+            {"scaleUp": {"selectPolicy": "Disabled"}},
+        ),
+        _make_hpa(
+            mocker,
+            "no-scale-up",
+            {PAUSED_ANNOTATION: json.dumps({"scaleDown": {"stabilizationWindowSeconds": 600}})},
+            {"scaleUp": {"selectPolicy": "Disabled"}},
+        ),
         _make_hpa(mocker, "never-paused", None, None),
     ]
     mocker.patch.object(kdm, "get_deployment_hpa", return_value=iter(hpas))
@@ -267,15 +286,20 @@ def test_resume_hpa_restores_original_behavior(mocker: MockerFixture) -> None:
 
     kdm.resume_hpa(deployment_name="worker")
 
+    def resumed(name: str, select_policy: str | None) -> unittest.mock._Call:
+        return unittest.mock.call(
+            hpa_name=name,
+            body={
+                "metadata": {"annotations": {PAUSED_ANNOTATION: None}},
+                "spec": {"behavior": {"scaleUp": {"selectPolicy": select_policy}}},
+            },
+        )
+
     assert mocked_patch.mock_calls == [
-        unittest.mock.call(
-            hpa_name="had-behavior",
-            body={"metadata": {"annotations": {PAUSED_ANNOTATION: None}}, "spec": {"behavior": behavior}},
-        ),
-        unittest.mock.call(
-            hpa_name="had-none",
-            body={"metadata": {"annotations": {PAUSED_ANNOTATION: None}}, "spec": {"behavior": None}},
-        ),
+        resumed("had-behavior", "Max"),
+        resumed("had-none", None),
+        resumed("was-disabled", "Disabled"),
+        resumed("no-scale-up", None),
     ]
 
 
