@@ -336,8 +336,9 @@ class TestMainMultiDatabase:
             },
         )
 
-        # Should not raise exception, just log error
-        main()
+        # The Job fails, so the deployment does not look successful.
+        with pytest.raises(Exception, match="Failed to start pods"):
+            main()
 
         # Verify error was logged
         mock_logger.error.assert_called_once()

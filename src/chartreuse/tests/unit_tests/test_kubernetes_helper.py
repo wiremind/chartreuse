@@ -113,6 +113,55 @@ def test_start_pods_clears_stopped_annotation(mocker: MockerFixture) -> None:
     assert mocked_re_enable.mock_calls == [unittest.mock.call(deployment_name="worker")]
 
 
+def test_start_pods_continues_after_failed_deployments(mocker: MockerFixture) -> None:
+    kdm = _make_kdm(mocker)
+    mocker.patch.object(
+        kdm,
+        "_get_expected_deployment_scale_dict",
+        return_value={0: {"broken": 1}, 1: {"unreachable": 1}, 2: {"worker": 2}},
+    )
+    mocker.patch.object(kdm, "resume_hpa")
+    mocker.patch.object(kdm, "re_enable_hpa")
+    first_error = kubernetes.client.rest.ApiException(status=403)
+    second_error = urllib3.exceptions.MaxRetryError(None, "/apis", "connection refused")
+    mocked_scale_up = mocker.patch.object(kdm, "scale_up_deployment", side_effect=[first_error, second_error, None])
+    mocked_annotate = mocker.patch.object(kdm, "annotate_deployment")
+
+    with pytest.raises(kubernetes.client.rest.ApiException) as raised:
+        kdm.start_pods()
+
+    assert raised.value is first_error
+    assert mocked_scale_up.mock_calls == [
+        unittest.mock.call("broken", 1),
+        unittest.mock.call("unreachable", 1),
+        unittest.mock.call("worker", 2),
+    ]
+    # The failed Deployments keep their annotation, so chartreuse-restore can find them.
+    assert mocked_annotate.mock_calls == [unittest.mock.call("worker", {STOPPED_ANNOTATION: None})]
+
+
+def test_restore_stopped_pods_continues_after_failed_deployments(mocker: MockerFixture) -> None:
+    kdm = _make_kdm(mocker)
+    mocker.patch.object(
+        kdm,
+        "_get_expected_deployment_scale_dict",
+        return_value={0: {"broken": 1}, 1: {"unreachable": 1}, 2: {"worker": 2}},
+    )
+    first_error = kubernetes.client.rest.ApiException(status=403)
+    second_error = urllib3.exceptions.MaxRetryError(None, "/apis", "connection refused")
+    mocker.patch.object(kdm, "resume_hpa", side_effect=[first_error, second_error, None])
+    mocker.patch.object(kdm, "re_enable_hpa")
+    mocker.patch.object(kdm, "_read_deployment", return_value=_make_deployment(mocker, {STOPPED_ANNOTATION: "x"}, 0))
+    mocked_scale_up = mocker.patch.object(kdm, "scale_up_deployment")
+    mocker.patch.object(kdm, "annotate_deployment")
+
+    with pytest.raises(kubernetes.client.rest.ApiException) as raised:
+        kdm.restore_stopped_pods()
+
+    assert raised.value is first_error
+    assert mocked_scale_up.mock_calls == [unittest.mock.call("worker", 2)]
+
+
 def test_restore_stopped_pods(mocker: MockerFixture) -> None:
     """
     Test that restore_stopped_pods only restores Deployments still carrying STOPPED_ANNOTATION,
@@ -307,6 +356,7 @@ def test_is_deployment_stopped(mocker: MockerFixture, phase: str, expected_stopp
     [
         kubernetes.client.rest.ApiException(status=504),
         kubernetes.client.rest.ApiException(status=429),
+        kubernetes.client.rest.ApiException(status=409),
         urllib3.exceptions.MaxRetryError(None, "/apis", "connection refused"),
     ],
 )
@@ -318,6 +368,26 @@ def test_scale_up_deployment_retries_transient_errors(
 
     kdm.scale_up_deployment("worker", 2)
     assert kdm.client_appsv1_api.patch_namespaced_deployment_scale.call_count == 2
+    assert sleeps == [2.0]
+
+
+def test_scale_up_deployment_reads_the_scale_again_after_a_conflict(mocker: MockerFixture, sleeps: list[float]) -> None:
+    kdm = _make_kdm(mocker)
+    stale = kubernetes.client.V1Scale(metadata=kubernetes.client.V1ObjectMeta(resource_version="1"))
+    stale.spec = kubernetes.client.V1ScaleSpec(replicas=0)
+    fresh = kubernetes.client.V1Scale(metadata=kubernetes.client.V1ObjectMeta(resource_version="2"))
+    fresh.spec = kubernetes.client.V1ScaleSpec(replicas=0)
+    kdm.client_appsv1_api.read_namespaced_deployment_scale.side_effect = [stale, fresh]
+    kdm.client_appsv1_api.patch_namespaced_deployment_scale.side_effect = [
+        kubernetes.client.rest.ApiException(status=409),
+        None,
+    ]
+
+    kdm.scale_up_deployment("worker", 2)
+
+    patch_calls = kdm.client_appsv1_api.patch_namespaced_deployment_scale.call_args_list
+    assert [call.args[2].metadata.resource_version for call in patch_calls] == ["1", "2"]
+    assert patch_calls[-1].args[2].spec.replicas == 2
     assert sleeps == [2.0]
 
 

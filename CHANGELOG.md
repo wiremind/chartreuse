@@ -1,5 +1,30 @@
 # Changelog
 
+## v7.2.2 (2026-12-18)
+
+### Upgrade
+- When the pods do not start after a successful migration, the `chartreuse-upgrade` Job fails. The
+  deployment fails too when it waits for the Job (Helm hook, Argo CD hook, or `--wait-for-jobs`).
+  Run `chartreuse-restore` to start the Deployments that stay at 0 replicas and to resume their HPAs.
+  A new deployment does this only when the chart renders the restore Job (`upgradeBeforeDeployment`
+  and `restorePods`).
+- With Argo CD and `upgradeBeforeDeployment: false`, the failed Job stops the sync before the
+  application Deployments. Sync again, or run `chartreuse-restore`.
+- When the Kubernetes API server is down, the start and the restore spend up to 2 minutes on each
+  Deployment before they go to the next one. With 15 Deployments, the Job can run for about 30 minutes.
+  Check that the timeout of the Job hook allows it.
+
+### Fix
+- The Kubernetes requests that use the backoff retry also retry a 409 Conflict: the start, the restore
+  and the stop annotation. The scale up sends the `resourceVersion` of the Scale it reads. A 409 tells
+  that the Deployment changed between the read and the patch. Each attempt reads the Scale again, so
+  the next patch sends the new `resourceVersion`. In 7.2.1, a 409 stopped the restore at once, and the
+  next Deployments stayed at 0 replicas with their HPAs paused.
+- The start and the restore of the pods try every Deployment, then raise the first error. A Deployment
+  that fails no longer leaves the next ones at 0 replicas with their HPAs paused. The failed Deployment
+  keeps its `wiremind.io/stopped-by` annotation, so `chartreuse-restore` can find it. The log lists the
+  Deployments that failed and the ones that succeeded.
+
 ## v7.2.1 (2026-12-04)
 
 ### Fix
