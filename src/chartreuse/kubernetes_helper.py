@@ -109,11 +109,16 @@ def retry_kubernetes_request_no_ignore(function: Callable) -> Callable:
     return wrapper
 
 
+# A 409 tells that the object changed after the read. A retried function that sends a resourceVersion
+# must read the object inside its retried body, so the next attempt sends the new resourceVersion.
+RETRYABLE_KUBERNETES_STATUSES = (409, 429)
+
+
 def _is_final_kubernetes_error(e: BaseException) -> bool:
-    # A 429 or a 5xx can pass. Any other answer of the API server will not change.
+    # A 409, a 429 or a 5xx can pass. Any other answer of the API server will not change.
     if not isinstance(e, kubernetes.client.rest.ApiException) or e.status is None:
         return False
-    return e.status != 429 and e.status < 500
+    return e.status not in RETRYABLE_KUBERNETES_STATUSES and e.status < 500
 
 
 def retry_kubernetes_with_backoff[**P, R](function: Callable[P, R]) -> Callable[P, R | None]:
