@@ -127,7 +127,9 @@ def main() -> None:
         try:
             deployment_manager.start_pods()
         except Exception:
-            logger.error("Couldn't scale up new pods in chartreuse_upgrade after migration, SHOULD BE DONE MANUALLY ! ")
+            # Fail the Job: a Deployment left at 0 replicas must not look like a successful deployment.
+            logger.error("Couldn't scale up new pods in chartreuse_upgrade after migration, run 'chartreuse-restore'!")
+            raise
 
 
 if __name__ == "__main__":
