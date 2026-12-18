@@ -144,6 +144,22 @@ def retry_kubernetes_with_backoff[**P, R](function: Callable[P, R]) -> Callable[
     return wrapper
 
 
+def _raise_first_error(errors: dict[str, Exception], succeeded: list[str]) -> None:
+    """
+    Raise the first error of a loop on Deployments, after the loop tried all of them.
+
+    One failed Deployment must not leave the next ones at 0 replicas with their HPAs paused.
+    """
+    if not errors:
+        return
+    logger.error(
+        "These Deployments failed and can stay stopped: %s. These Deployments succeeded: %s.",
+        ", ".join(errors),
+        ", ".join(succeeded) or "none",
+    )
+    raise next(iter(errors.values()))
+
+
 def _get_namespace_from_kube() -> str:
     return open("/var/run/secrets/kubernetes.io/serviceaccount/namespace").read()
 
@@ -415,14 +431,22 @@ class KubernetesDeploymentManager:
             return
 
         scaled: bool = False
+        started: list[str] = []
+        errors: dict[str, Exception] = {}
         for priority_dict in expected_deployment_scale_dict.values():
             if len(priority_dict):
                 scaled = True
                 for name, expected_scale in priority_dict.items():
-                    self.resume_hpa(deployment_name=name)
-                    self.re_enable_hpa(deployment_name=name)
-                    self.scale_up_deployment(name, expected_scale)
-                    self.annotate_deployment(name, {STOPPED_ANNOTATION: None})
+                    try:
+                        self.resume_hpa(deployment_name=name)
+                        self.re_enable_hpa(deployment_name=name)
+                        self.scale_up_deployment(name, expected_scale)
+                        self.annotate_deployment(name, {STOPPED_ANNOTATION: None})
+                        started.append(name)
+                    except Exception as e:
+                        logger.exception("Could not start Deployment %s, continuing with the next ones", name)
+                        errors[name] = e
+        _raise_first_error(errors, started)
         if scaled:
             logger.info("Done scaling up application Deployments")
         else:
@@ -448,25 +472,38 @@ class KubernetesDeploymentManager:
 
         logger.info("Restoring Deployments left stopped...")
         restored: list[str] = []
+        errors: dict[str, Exception] = {}
         for priority in sorted(expected_deployment_scale_dict):
             for name, expected_scale in expected_deployment_scale_dict[priority].items():
-                self.resume_hpa(deployment_name=name)
-                self.re_enable_hpa(deployment_name=name)
-                deployment = self._read_deployment(name)
-                if deployment is None:
-                    continue
-                if STOPPED_ANNOTATION not in (deployment.metadata.annotations or {}):
-                    continue
-                if not deployment.spec.replicas:
-                    target_scale = expected_scale
-                    if target_scale < 1 and any(self.get_deployment_hpa(deployment_name=name)):
-                        # Any scale >= 1 re-arms the HPA, which then enforces its own minReplicas
-                        target_scale = 1
-                    if target_scale > 0:
-                        self.scale_up_deployment(name, target_scale)
-                self.annotate_deployment(name, {STOPPED_ANNOTATION: None})
-                restored.append(name)
+                try:
+                    if self._restore_deployment(name, expected_scale):
+                        restored.append(name)
+                except Exception as e:
+                    logger.exception("Could not restore Deployment %s, continuing with the next ones", name)
+                    errors[name] = e
+        _raise_first_error(errors, restored)
         if restored:
             logger.info("Done restoring stopped Deployments: %s", ", ".join(restored))
         else:
             logger.info("No stopped Deployments to restore")
+
+    def _restore_deployment(self, name: str, expected_scale: int) -> bool:
+        """
+        Restore one Deployment for restore_stopped_pods(). Return True when it carried STOPPED_ANNOTATION.
+        """
+        self.resume_hpa(deployment_name=name)
+        self.re_enable_hpa(deployment_name=name)
+        deployment = self._read_deployment(name)
+        if deployment is None:
+            return False
+        if STOPPED_ANNOTATION not in (deployment.metadata.annotations or {}):
+            return False
+        if not deployment.spec.replicas:
+            target_scale = expected_scale
+            if target_scale < 1 and any(self.get_deployment_hpa(deployment_name=name)):
+                # Any scale >= 1 re-arms the HPA, which then enforces its own minReplicas
+                target_scale = 1
+            if target_scale > 0:
+                self.scale_up_deployment(name, target_scale)
+        self.annotate_deployment(name, {STOPPED_ANNOTATION: None})
+        return True
