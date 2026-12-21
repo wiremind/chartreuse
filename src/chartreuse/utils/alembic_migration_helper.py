@@ -12,6 +12,11 @@ from .retry import retry_with_backoff
 
 logger = logging.getLogger(__name__)
 
+# alembic current imports the env.py of the application, often with all its models. A pod with a
+# small CPU limit can take more than a minute to do it. 300 seconds leave one more attempt inside
+# the retry budget of 360 seconds.
+ALEMBIC_CURRENT_TIMEOUT = 300
+
 
 def _is_final_database_error(e: BaseException) -> bool:
     # NoSuchModuleError (unknown dialect) is an ArgumentError.
@@ -104,7 +109,7 @@ class AlembicMigrationHelper:
     def _get_alembic_current(self) -> str:
         command: str = f"alembic -c {self.alembic_config_file_path} {self.additional_parameters} current"
         alembic_current, stderr, returncode = run_command(
-            command, return_result=True, timeout=60, cwd=self.alembic_directory_path
+            command, return_result=True, timeout=ALEMBIC_CURRENT_TIMEOUT, cwd=self.alembic_directory_path
         )
         if returncode != 0:
             raise SubprocessError(f"{command} has failed: {alembic_current}, {stderr}")

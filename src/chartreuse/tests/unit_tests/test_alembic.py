@@ -197,7 +197,7 @@ def test_additional_parameters_current(mocker: MockerFixture) -> None:
     )
     alembic_migration_helper._get_alembic_current()
     mocked_run_command.assert_called_with(
-        "alembic -c alembic.ini foo bar current", return_result=True, timeout=60, cwd="/app/alembic"
+        "alembic -c alembic.ini foo bar current", return_result=True, timeout=300, cwd="/app/alembic"
     )
 
 
@@ -501,7 +501,7 @@ def test_get_alembic_current_retries_when_command_fails_or_hangs(mocker: MockerF
 
     assert _helper()._get_alembic_current() == "e1f79bafdfa2 (head)"
     assert mocked_run_command.call_count == 3
-    assert mocked_run_command.call_args.kwargs["timeout"] == 60
+    assert mocked_run_command.call_args.kwargs["timeout"] == 300
 
 
 def test_upgrade_db_is_not_retried(mocker: MockerFixture) -> None:
